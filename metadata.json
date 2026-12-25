@@ -1,0 +1,8 @@
+{
+  "name": "chameleon-bar",
+  "description": "Gives your top bar a chameleon effect, dynamically adapting its color to the active window.",
+  "uuid": "chameleon-bar@umesh-eswaran.github.io",
+  "shell-version": [
+    "50"
+  ]
+}
