@@ -18,6 +18,7 @@
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
+import Meta from 'gi://Meta';
 
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -27,6 +28,7 @@ Gio._promisify(Shell.Screenshot.prototype, 'pick_color');
 const SAMPLE_DELAY_MS = 200;
 const SAMPLE_Y_OFFSET = 12;
 const SAMPLE_X_FRACTIONS = [0.2, 0.35, 0.5, 0.65, 0.8];
+const LIGHT_LUMINANCE_THRESHOLD = 145;
 
 export default class ChameleonBarExtension extends Extension {
     enable() {
@@ -43,9 +45,9 @@ export default class ChameleonBarExtension extends Extension {
             () => this._onOverviewShowing()
         );
 
-        this._overviewHidingId = Main.overview.connect(
-            'hiding',
-            () => this._onOverviewHiding()
+        this._overviewHiddenId = Main.overview.connect(
+            'hidden',
+            () => this._onOverviewHidden()
         );
 
         this._onFocusChanged();
@@ -54,6 +56,7 @@ export default class ChameleonBarExtension extends Extension {
     disable() {
         this._enabled = false;
         this._cancelPendingSample();
+        this._resetPanelStyle();
 
         if (this._focusId) {
             global.display.disconnect(this._focusId);
@@ -65,22 +68,27 @@ export default class ChameleonBarExtension extends Extension {
             this._overviewShowingId = null;
         }
 
-        if (this._overviewHidingId) {
-            Main.overview.disconnect(this._overviewHidingId);
-            this._overviewHidingId = null;
+        if (this._overviewHiddenId) {
+            Main.overview.disconnect(this._overviewHiddenId);
+            this._overviewHiddenId = null;
         }
     }
 
     _onFocusChanged() {
         this._cancelPendingSample();
 
-        const window = global.display.focus_window;
-        if (!window) {
-            console.log('[Chameleon Bar] No active window');
+        if (Main.overview.visible) {
+            this._resetPanelStyle();
             return;
         }
 
-        if (window.get_monitor() !== Main.layoutManager.primaryIndex) {
+        const window = global.display.focus_window;
+        if (
+            !window ||
+            window.get_monitor() !== Main.layoutManager.primaryIndex ||
+            window.get_window_type() !== Meta.WindowType.NORMAL
+        ) {
+            this._resetPanelStyle();
             return;
         }
 
@@ -97,11 +105,10 @@ export default class ChameleonBarExtension extends Extension {
 
     _onOverviewShowing() {
         this._cancelPendingSample();
-        console.log('[Chameleon Bar] Overview opened');
+        this._resetPanelStyle();
     }
 
-    _onOverviewHiding() {
-        console.log('[Chameleon Bar] Overview closed');
+    _onOverviewHidden() {
         this._onFocusChanged();
     }
 
@@ -126,17 +133,16 @@ export default class ChameleonBarExtension extends Extension {
             for (const fraction of SAMPLE_X_FRACTIONS) {
                 const x = Math.round(rect.x + rect.width * fraction);
                 const result = await screenshot.pick_color(x, y);
-                const color = Array.isArray(result) ? result[result.length - 1] : result;
-
-                if (!this._enabled || global.display.focus_window !== window) {
+                if (!this._enabled || Main.overview.visible || global.display.focus_window !== window) {
                     return;
                 }
+                const color = Array.isArray(result) ? result[result.length - 1] : result;
 
-                const r = typeof color.get_red_byte === 'function' ? color.get_red_byte() : color.red;
-                const g = typeof color.get_green_byte === 'function' ? color.get_green_byte() : color.green;
-                const b = typeof color.get_blue_byte === 'function' ? color.get_blue_byte() : color.blue;
-                console.log('[Chameleon Bar] raw:', result, Object.getOwnPropertyNames(Object.getPrototypeOf(color)));
-                samples.push({ r, g, b });
+                samples.push({
+                    r: color.red,
+                    g: color.green,
+                    b: color.blue,
+                });
             }
         } catch (e) {
             console.error(`[Chameleon Bar] Sampling failed: ${e.message}`);
@@ -146,10 +152,35 @@ export default class ChameleonBarExtension extends Extension {
         const r = this._median(samples.map(s => s.r));
         const g = this._median(samples.map(s => s.g));
         const b = this._median(samples.map(s => s.b));
-
         console.log(
-            `[Chameleon Bar] ${window.get_wm_class()} -> rgb(${r}, ${g}, ${b})`
+            `[Chameleon Bar] ${window.get_wm_class()} | ` +
+            `samples: ${samples.map(s => `(${s.r},${s.g},${s.b})`).join(' ')} | ` +
+            `final: rgb(${r}, ${g}, ${b})`
         );
+        this._applyPanelColor(r, g, b);
+    }
+
+    _applyPanelColor(r, g, b) {
+        const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
+        const isLight = luminance > LIGHT_LUMINANCE_THRESHOLD;
+
+        Main.panel.add_style_class_name('chameleon-bar-active');
+        Main.panel.set_style(`background-color: rgb(${r}, ${g}, ${b});`);
+
+        if (isLight) {
+            Main.panel.add_style_class_name('chameleon-bar-light');
+            Main.panel.remove_style_class_name('chameleon-bar-dark');
+        } else {
+            Main.panel.add_style_class_name('chameleon-bar-dark');
+            Main.panel.remove_style_class_name('chameleon-bar-light');
+        }
+    }
+
+    _resetPanelStyle() {
+        Main.panel.set_style(null);
+        Main.panel.remove_style_class_name('chameleon-bar-active');
+        Main.panel.remove_style_class_name('chameleon-bar-light');
+        Main.panel.remove_style_class_name('chameleon-bar-dark');
     }
 
     _median(values) {

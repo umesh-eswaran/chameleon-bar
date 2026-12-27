@@ -1,1 +1,21 @@
 /* Add your custom extension styling here */
+#panel.chameleon-bar-active {
+    transition-duration: 200ms;
+}
+
+#panel.chameleon-bar-light,
+#panel.chameleon-bar-light .panel-button {
+    color: #1e1e1e;
+}
+
+#panel.chameleon-bar-light .panel-button:hover,
+#panel.chameleon-bar-light .panel-button:active,
+#panel.chameleon-bar-light .panel-button:checked {
+    background-color: rgba(0, 0, 0, 0.12);
+    color: #000000;
+}
+
+#panel.chameleon-bar-dark,
+#panel.chameleon-bar-dark .panel-button {
+    color: #f2f2f2;
+}
