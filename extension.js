@@ -17,8 +17,8 @@
  */
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
-import Shell from 'gi://Shell';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -26,17 +26,30 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 Gio._promisify(Shell.Screenshot.prototype, 'pick_color');
 
 const SAMPLE_DELAY_MS = 200;
-const SAMPLE_Y_OFFSET = 12;
+const ANIMATION_DELAY_MS = 500;
+const SAMPLE_Y_OFFSET = 24;
 const SAMPLE_X_FRACTIONS = [0.2, 0.35, 0.5, 0.65, 0.8];
 const LIGHT_LUMINANCE_THRESHOLD = 145;
+const TOP_TOUCH_TOLERANCE = 16;
+const ONLY_TOUCHING_TOP = true; // Set to false to tint for floating windows too
 
 export default class ChameleonBarExtension extends Extension {
     enable() {
         this._enabled = true;
         this._sampleTimeoutId = null;
+        this._sampleSeq = 0;
+
+        this._trackedWindow = null;
+        this._positionChangedId = null;
+        this._sizeChangedId = null;
 
         this._focusId = global.display.connect(
             'notify::focus-window',
+            () => this._onFocusChanged()
+        );
+
+        this._workspaceChangedId = global.workspace_manager.connect(
+            'active-workspace-changed',
             () => this._onFocusChanged()
         );
 
@@ -56,11 +69,17 @@ export default class ChameleonBarExtension extends Extension {
     disable() {
         this._enabled = false;
         this._cancelPendingSample();
+        this._untrackWindow();
         this._resetPanelStyle();
 
         if (this._focusId) {
             global.display.disconnect(this._focusId);
             this._focusId = null;
+        }
+
+        if (this._workspaceChangedId) {
+            global.workspace_manager.disconnect(this._workspaceChangedId);
+            this._workspaceChangedId = null;
         }
 
         if (this._overviewShowingId) {
@@ -74,33 +93,115 @@ export default class ChameleonBarExtension extends Extension {
         }
     }
 
+    _trackWindow(window) {
+        if (this._trackedWindow === window) {
+            return;
+        }
+
+        this._untrackWindow();
+
+        if (!window) {
+            return;
+        }
+
+        this._trackedWindow = window;
+        this._positionChangedId = window.connect(
+            'position-changed',
+            () => this._scheduleSample(window, ANIMATION_DELAY_MS)
+        );
+        this._sizeChangedId = window.connect(
+            'size-changed',
+            () => this._scheduleSample(window, ANIMATION_DELAY_MS)
+        );
+    }
+
+    _untrackWindow() {
+        if (this._trackedWindow) {
+            if (this._positionChangedId) {
+                this._trackedWindow.disconnect(this._positionChangedId);
+                this._positionChangedId = null;
+            }
+
+            if (this._sizeChangedId) {
+                this._trackedWindow.disconnect(this._sizeChangedId);
+                this._sizeChangedId = null;
+            }
+
+            this._trackedWindow = null;
+        }
+    }
+
     _onFocusChanged() {
         this._cancelPendingSample();
 
         if (Main.overview.visible) {
+            this._untrackWindow();
             this._resetPanelStyle();
             return;
         }
 
         const window = global.display.focus_window;
-        if (
-            !window ||
-            window.get_monitor() !== Main.layoutManager.primaryIndex ||
-            window.get_window_type() !== Meta.WindowType.NORMAL
-        ) {
+        if (!window || window.get_window_type() !== Meta.WindowType.NORMAL) {
+            this._untrackWindow();
+            this._resetPanelStyle();
+            return;
+        }
+
+        // Track even if on a secondary monitor so dragging it onto primary triggers a sample
+        this._trackWindow(window);
+        this._scheduleSample(window);
+    }
+
+    _scheduleSample(window, delay = SAMPLE_DELAY_MS) {
+        this._cancelPendingSample();
+
+        if (Main.overview.visible || !this._shouldTintForWindow(window)) {
             this._resetPanelStyle();
             return;
         }
 
         this._sampleTimeoutId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
-            SAMPLE_DELAY_MS,
+            delay,
             () => {
                 this._sampleTimeoutId = null;
-                this._sampleWindowColor(window);
+                this._sampleWindowColor(window).catch(e => {
+                    console.error(`[Chameleon Bar] Unexpected error: ${e.message}`);
+                });
                 return GLib.SOURCE_REMOVE;
             }
         );
+    }
+
+    _shouldTintForWindow(window) {
+        if (!window || window.get_window_type() !== Meta.WindowType.NORMAL) {
+            return false;
+        }
+
+        if (window.get_monitor() !== Main.layoutManager.primaryIndex) {
+            return false;
+        }
+
+        if (window.is_fullscreen()) {
+            return false;
+        }
+
+        if (!ONLY_TOUCHING_TOP) {
+            return true;
+        }
+
+        if (window.is_maximized()) {
+            return true;
+        }
+
+        const monitor = Main.layoutManager.primaryMonitor;
+        if (!monitor) {
+            return false;
+        }
+
+        const rect = window.get_frame_rect();
+        const panelBottom = monitor.y + Main.layoutManager.panelBox.height;
+        return rect.y <= panelBottom + TOP_TOUCH_TOLERANCE;
     }
 
     _onOverviewShowing() {
@@ -113,6 +214,7 @@ export default class ChameleonBarExtension extends Extension {
     }
 
     _cancelPendingSample() {
+        this._sampleSeq++;
         if (this._sampleTimeoutId) {
             GLib.Source.remove(this._sampleTimeoutId);
             this._sampleTimeoutId = null;
@@ -120,24 +222,44 @@ export default class ChameleonBarExtension extends Extension {
     }
 
     async _sampleWindowColor(window) {
-        const rect = window.get_frame_rect();
-        if (rect.width < 100 || rect.height < 40) {
+        const seq = this._sampleSeq;
+
+        if (!this._shouldTintForWindow(window)) {
+            this._resetPanelStyle();
             return;
         }
 
-        const y = Math.round(rect.y + SAMPLE_Y_OFFSET);
+        const monitor = Main.layoutManager.primaryMonitor;
+        const rect = window.get_frame_rect();
+        if (!monitor || rect.width < 100 || rect.height < 40) {
+            return;
+        }
+
+        const minX = monitor.x;
+        const maxX = monitor.x + monitor.width - 1;
+        const minY = monitor.y;
+        const maxY = monitor.y + monitor.height - 1;
+
+        const y = Math.max(minY, Math.min(maxY, Math.round(rect.y + SAMPLE_Y_OFFSET)));
         const screenshot = new Shell.Screenshot();
         const samples = [];
 
         try {
             for (const fraction of SAMPLE_X_FRACTIONS) {
-                const x = Math.round(rect.x + rect.width * fraction);
+                const rawX = Math.round(rect.x + rect.width * fraction);
+                const x = Math.max(minX, Math.min(maxX, rawX));
+
                 const result = await screenshot.pick_color(x, y);
-                if (!this._enabled || Main.overview.visible || global.display.focus_window !== window) {
+                if (
+                    !this._enabled ||
+                    seq !== this._sampleSeq ||
+                    Main.overview.visible ||
+                    global.display.focus_window !== window
+                ) {
                     return;
                 }
-                const color = Array.isArray(result) ? result[result.length - 1] : result;
 
+                const color = Array.isArray(result) ? result[result.length - 1] : result;
                 samples.push({
                     r: color.red,
                     g: color.green,
@@ -154,18 +276,23 @@ export default class ChameleonBarExtension extends Extension {
         const b = this._median(samples.map(s => s.b));
         console.log(
             `[Chameleon Bar] ${window.get_wm_class()} | ` +
-            `samples: ${samples.map(s => `(${s.r},${s.g},${s.b})`).join(' ')} | ` +
-            `final: rgb(${r}, ${g}, ${b})`
+            `rect:(${rect.x},${rect.y},${rect.width}x${rect.height}) ` +
+            `panelH:${Main.layoutManager.panelBox.height} y:${y} | ` +
+            `rgb(${r},${g},${b})`
         );
         this._applyPanelColor(r, g, b);
     }
 
     _applyPanelColor(r, g, b) {
+        console.log(`[Chameleon Bar] Applying rgb(${r}, ${g}, ${b})`);
         const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
         const isLight = luminance > LIGHT_LUMINANCE_THRESHOLD;
 
         Main.panel.add_style_class_name('chameleon-bar-active');
-        Main.panel.set_style(`background-color: rgb(${r}, ${g}, ${b});`);
+        Main.panel.set_style(
+            `background-color: rgb(${r}, ${g}, ${b}) !important; ` +
+            `background-image: none !important;`
+        );
 
         if (isLight) {
             Main.panel.add_style_class_name('chameleon-bar-light');
