@@ -15,66 +15,145 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
-import { Extension } from "resource:///org/gnome/shell/extensions/extension.js";
-import * as Main from "resource:///org/gnome/shell/ui/main.js";
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Shell from 'gi://Shell';
 
-export default class PlainExampleExtension extends Extension {
-  enable() {
-    this._focusId = global.display.connect("notify::focus-window", () =>
-      this._onFocusChanged(),
-    );
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-    this._overviewShowingId = Main.overview.connect("showing", () =>
-      this._onOverviewShowing(),
-    );
+Gio._promisify(Shell.Screenshot.prototype, 'pick_color');
 
-    this._overviewHidingId = Main.overview.connect("hiding", () =>
-      this._onOverviewHiding(),
-    );
-  }
+const SAMPLE_DELAY_MS = 200;
+const SAMPLE_Y_OFFSET = 12;
+const SAMPLE_X_FRACTIONS = [0.2, 0.35, 0.5, 0.65, 0.8];
 
-  disable() {
-    if (this._focusId) {
-      global.display.disconnect(this._focusId);
-      this._focusId = null;
+export default class ChameleonBarExtension extends Extension {
+    enable() {
+        this._enabled = true;
+        this._sampleTimeoutId = null;
+
+        this._focusId = global.display.connect(
+            'notify::focus-window',
+            () => this._onFocusChanged()
+        );
+
+        this._overviewShowingId = Main.overview.connect(
+            'showing',
+            () => this._onOverviewShowing()
+        );
+
+        this._overviewHidingId = Main.overview.connect(
+            'hiding',
+            () => this._onOverviewHiding()
+        );
+
+        this._onFocusChanged();
     }
 
-    if (this._overviewShowingId) {
-      Main.overview.disconnect(this._overviewShowingId);
-      this._overviewShowingId = null;
+    disable() {
+        this._enabled = false;
+        this._cancelPendingSample();
+
+        if (this._focusId) {
+            global.display.disconnect(this._focusId);
+            this._focusId = null;
+        }
+
+        if (this._overviewShowingId) {
+            Main.overview.disconnect(this._overviewShowingId);
+            this._overviewShowingId = null;
+        }
+
+        if (this._overviewHidingId) {
+            Main.overview.disconnect(this._overviewHidingId);
+            this._overviewHidingId = null;
+        }
     }
 
-    if (this._overviewHidingId) {
-      Main.overview.disconnect(this._overviewHidingId);
-      this._overviewHidingId = null;
+    _onFocusChanged() {
+        this._cancelPendingSample();
+
+        const window = global.display.focus_window;
+        if (!window) {
+            console.log('[Chameleon Bar] No active window');
+            return;
+        }
+
+        if (window.get_monitor() !== Main.layoutManager.primaryIndex) {
+            return;
+        }
+
+        this._sampleTimeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            SAMPLE_DELAY_MS,
+            () => {
+                this._sampleTimeoutId = null;
+                this._sampleWindowColor(window);
+                return GLib.SOURCE_REMOVE;
+            }
+        );
     }
-  }
 
-  _onFocusChanged() {
-    const window = global.display.focus_window;
-
-    if (!window) {
-      console.log("[Chameleon-bar] No window is focused");
-      return;
+    _onOverviewShowing() {
+        this._cancelPendingSample();
+        console.log('[Chameleon Bar] Overview opened');
     }
 
-    const wmClass = window.get_wm_class();
-    const title = window.get_title();
-    const rect = window.get_frame_rect();
-    const isPrimary = window.get_monitor() === Main.layoutManager.primaryIndex;
-    console.log(
-      `[Chameleon Bar] Focus -> ${wmClass} ("${title}") | ` +
-        `x:${rect.x}, y:${rect.y}, w:${rect.width}, h:${rect.height} | ` +
-        `primary:${isPrimary}`,
-    );
-  }
+    _onOverviewHiding() {
+        console.log('[Chameleon Bar] Overview closed');
+        this._onFocusChanged();
+    }
 
-  _onOverviewShowing() {
-    console.log("[Chameleon Bar] Overview opened");
-  }
+    _cancelPendingSample() {
+        if (this._sampleTimeoutId) {
+            GLib.Source.remove(this._sampleTimeoutId);
+            this._sampleTimeoutId = null;
+        }
+    }
 
-  _onOverviewHiding() {
-    console.log("[Chameleon Bar] Overview closed");
-    this._onFocusChanged();
-  }
+    async _sampleWindowColor(window) {
+        const rect = window.get_frame_rect();
+        if (rect.width < 100 || rect.height < 40) {
+            return;
+        }
+
+        const y = Math.round(rect.y + SAMPLE_Y_OFFSET);
+        const screenshot = new Shell.Screenshot();
+        const samples = [];
+
+        try {
+            for (const fraction of SAMPLE_X_FRACTIONS) {
+                const x = Math.round(rect.x + rect.width * fraction);
+                const result = await screenshot.pick_color(x, y);
+                const color = Array.isArray(result) ? result[result.length - 1] : result;
+
+                if (!this._enabled || global.display.focus_window !== window) {
+                    return;
+                }
+
+                const r = typeof color.get_red_byte === 'function' ? color.get_red_byte() : color.red;
+                const g = typeof color.get_green_byte === 'function' ? color.get_green_byte() : color.green;
+                const b = typeof color.get_blue_byte === 'function' ? color.get_blue_byte() : color.blue;
+                console.log('[Chameleon Bar] raw:', result, Object.getOwnPropertyNames(Object.getPrototypeOf(color)));
+                samples.push({ r, g, b });
+            }
+        } catch (e) {
+            console.error(`[Chameleon Bar] Sampling failed: ${e.message}`);
+            return;
+        }
+
+        const r = this._median(samples.map(s => s.r));
+        const g = this._median(samples.map(s => s.g));
+        const b = this._median(samples.map(s => s.b));
+
+        console.log(
+            `[Chameleon Bar] ${window.get_wm_class()} -> rgb(${r}, ${g}, ${b})`
+        );
+    }
+
+    _median(values) {
+        const sorted = [...values].sort((a, b) => a - b);
+        return sorted[Math.floor(sorted.length / 2)];
+    }
 }
