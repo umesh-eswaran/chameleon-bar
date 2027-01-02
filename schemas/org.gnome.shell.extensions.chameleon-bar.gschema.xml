@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.chameleon-bar"
+          path="/org/gnome/shell/extensions/chameleon-bar/">
+
+    <key name="only-touching-top" type="b">
+      <default>true</default>
+      <summary>Only tint for windows touching the top bar</summary>
+      <description>When enabled, floating windows away from the top panel will not tint the bar.</description>
+    </key>
+
+    <key name="sample-delay-ms" type="i">
+      <default>200</default>
+      <range min="50" max="1000"/>
+      <summary>Focus sample delay (ms)</summary>
+      <description>Delay before sampling the header bar after switching windows.</description>
+    </key>
+
+    <key name="animation-delay-ms" type="i">
+      <default>500</default>
+      <range min="100" max="1500"/>
+      <summary>Maximize/resize delay (ms)</summary>
+      <description>Delay before sampling after a window moves, resizes, or maximizes.</description>
+    </key>
+
+    <key name="sample-y-offset" type="i">
+      <default>24</default>
+      <range min="6" max="60"/>
+      <summary>Vertical sample offset (px)</summary>
+      <description>Pixels below the top edge of the window to sample the header bar color.</description>
+    </key>
+
+    <key name="luminance-threshold" type="i">
+      <default>145</default>
+      <range min="80" max="220"/>
+      <summary>Light/dark text threshold</summary>
+      <description>Luminance cutoff (0–255) for switching panel text between light and dark.</description>
+    </key>
+
+  </schema>
+</schemalist>

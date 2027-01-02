@@ -25,19 +25,20 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 Gio._promisify(Shell.Screenshot.prototype, 'pick_color');
 
-const SAMPLE_DELAY_MS = 200;
-const ANIMATION_DELAY_MS = 500;
-const SAMPLE_Y_OFFSET = 24;
 const SAMPLE_X_FRACTIONS = [0.2, 0.35, 0.5, 0.65, 0.8];
-const LIGHT_LUMINANCE_THRESHOLD = 145;
 const TOP_TOUCH_TOLERANCE = 16;
-const ONLY_TOUCHING_TOP = true; // Set to false to tint for floating windows too
 
 export default class ChameleonBarExtension extends Extension {
     enable() {
         this._enabled = true;
         this._sampleTimeoutId = null;
         this._sampleSeq = 0;
+
+        this._settings = this.getSettings();
+        this._settingsChangedId = this._settings.connect(
+            'changed',
+            () => this._onFocusChanged()
+        );
 
         this._trackedWindow = null;
         this._positionChangedId = null;
@@ -71,6 +72,12 @@ export default class ChameleonBarExtension extends Extension {
         this._cancelPendingSample();
         this._untrackWindow();
         this._resetPanelStyle();
+
+        if (this._settings && this._settingsChangedId) {
+            this._settings.disconnect(this._settingsChangedId);
+            this._settingsChangedId = null;
+        }
+        this._settings = null;
 
         if (this._focusId) {
             global.display.disconnect(this._focusId);
@@ -107,11 +114,11 @@ export default class ChameleonBarExtension extends Extension {
         this._trackedWindow = window;
         this._positionChangedId = window.connect(
             'position-changed',
-            () => this._scheduleSample(window, ANIMATION_DELAY_MS)
+            () => this._scheduleSample(window, this._settings.get_int('animation-delay-ms'))
         );
         this._sizeChangedId = window.connect(
             'size-changed',
-            () => this._scheduleSample(window, ANIMATION_DELAY_MS)
+            () => this._scheduleSample(window, this._settings.get_int('animation-delay-ms'))
         );
     }
 
@@ -147,12 +154,11 @@ export default class ChameleonBarExtension extends Extension {
             return;
         }
 
-        // Track even if on a secondary monitor so dragging it onto primary triggers a sample
         this._trackWindow(window);
         this._scheduleSample(window);
     }
 
-    _scheduleSample(window, delay = SAMPLE_DELAY_MS) {
+    _scheduleSample(window, delay = null) {
         this._cancelPendingSample();
 
         if (Main.overview.visible || !this._shouldTintForWindow(window)) {
@@ -160,9 +166,11 @@ export default class ChameleonBarExtension extends Extension {
             return;
         }
 
+        const effectiveDelay = delay ?? this._settings.get_int('sample-delay-ms');
+
         this._sampleTimeoutId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
-            delay,
+            effectiveDelay,
             () => {
                 this._sampleTimeoutId = null;
                 this._sampleWindowColor(window).catch(e => {
@@ -186,7 +194,7 @@ export default class ChameleonBarExtension extends Extension {
             return false;
         }
 
-        if (!ONLY_TOUCHING_TOP) {
+        if (!this._settings.get_boolean('only-touching-top')) {
             return true;
         }
 
@@ -240,7 +248,8 @@ export default class ChameleonBarExtension extends Extension {
         const minY = monitor.y;
         const maxY = monitor.y + monitor.height - 1;
 
-        const y = Math.max(minY, Math.min(maxY, Math.round(rect.y + SAMPLE_Y_OFFSET)));
+        const yOffset = this._settings.get_int('sample-y-offset');
+        const y = Math.max(minY, Math.min(maxY, Math.round(rect.y + yOffset)));
         const screenshot = new Shell.Screenshot();
         const samples = [];
 
@@ -274,19 +283,13 @@ export default class ChameleonBarExtension extends Extension {
         const r = this._median(samples.map(s => s.r));
         const g = this._median(samples.map(s => s.g));
         const b = this._median(samples.map(s => s.b));
-        console.log(
-            `[Chameleon Bar] ${window.get_wm_class()} | ` +
-            `rect:(${rect.x},${rect.y},${rect.width}x${rect.height}) ` +
-            `panelH:${Main.layoutManager.panelBox.height} y:${y} | ` +
-            `rgb(${r},${g},${b})`
-        );
         this._applyPanelColor(r, g, b);
     }
 
     _applyPanelColor(r, g, b) {
-        console.log(`[Chameleon Bar] Applying rgb(${r}, ${g}, ${b})`);
+        const threshold = this._settings.get_int('luminance-threshold');
         const luminance = 0.299 * r + 0.587 * g + 0.114 * b;
-        const isLight = luminance > LIGHT_LUMINANCE_THRESHOLD;
+        const isLight = luminance > threshold;
 
         Main.panel.add_style_class_name('chameleon-bar-active');
         Main.panel.set_style(

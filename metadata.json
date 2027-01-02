@@ -4,5 +4,6 @@
   "uuid": "chameleon-bar@umesh-eswaran.github.io",
   "shell-version": [
     "50"
-  ]
+  ],
+  "settings-schema": "org.gnome.shell.extensions.chameleon-bar"
 }
